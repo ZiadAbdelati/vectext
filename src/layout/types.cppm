@@ -365,6 +365,7 @@ class TextLineBreaks {
 enum class TextLineMetrics { AllFonts, PrimaryFont };
 enum class TextLineAdvance { LineBox, FontHeight, FixedHeight };
 enum class TextLineHeightAlignment { Top, Center, Bottom };
+enum class TextLineWidth { Logical, InkRight };
 enum class GlyphHinting { None, Light, Default, Medium, Full };
 inline constexpr auto valid_hinting(GlyphHinting value) -> bool {
     return value >= GlyphHinting::None && value <= GlyphHinting::Full;
@@ -408,6 +409,8 @@ struct TextRequest {
     // OpenType weight (1..1000) overrides bold. An unset regular style keeps the source default.
     Option<unsigned> weight{};
     slice<String> fallback_families;
+    // Controls whether width limits compare against logical advances or the rightmost ink edge.
+    TextLineWidth line_width{TextLineWidth::Logical};
     auto requested_weight() const -> Option<unsigned> {
         return detail::requested_weight(weight, bold);
     }
@@ -469,6 +472,7 @@ struct TextFormat {
     GlyphHinting hinting{GlyphHinting::Default};
     Option<Scalar> tab_stop_distance;
     Option<unsigned> weight{};
+    TextLineWidth line_width{TextLineWidth::Logical};
     auto requested_weight() const -> Option<unsigned> {
         return detail::requested_weight(weight, bold);
     }
@@ -488,6 +492,7 @@ struct TextFormat {
                (line_height.is_none() || (finite(*line_height) && *line_height >= 0)) &&
                (line_height_alignment >= TextLineHeightAlignment::Top &&
                 line_height_alignment <= TextLineHeightAlignment::Bottom) &&
+               (line_width >= TextLineWidth::Logical && line_width <= TextLineWidth::InkRight) &&
                valid_hinting(hinting) &&
                (overflow >= TextOverflow::Clip &&
                 overflow <= TextOverflow::EllipsisIfSuffixExceedsWidth) &&
@@ -715,6 +720,7 @@ struct TextLayoutData {
     GlyphHinting hinting{GlyphHinting::Default};
     TextLineAdvance line_advance{TextLineAdvance::LineBox};
     Option<Scalar> tab_stop_distance;
+    TextLineWidth line_width{TextLineWidth::Logical};
 };
 class TextLayout {
     struct Data {
@@ -763,6 +769,7 @@ class TextLayout {
         return data_->value.line_height_alignment;
     }
     auto line_advance() const -> TextLineAdvance { return data_->value.line_advance; }
+    auto line_width() const -> TextLineWidth { return data_->value.line_width; }
     auto hinting() const -> GlyphHinting { return data_->value.hinting; }
     auto tab_stop_distance() const -> Option<Scalar> { return data_->value.tab_stop_distance; }
     auto lines() const -> slice<TextLine> { return data_->value.lines.as_slice(); }

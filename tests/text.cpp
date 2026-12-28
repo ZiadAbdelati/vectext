@@ -567,4 +567,110 @@ TEST(Vectext, InlineObjectEmAndNormalizedBytes) {
 TEST(Vectext, Fallback) { fallback(); }
 TEST(Vectext, FontLifetimeAndEviction) { font_lifetime_and_eviction(); }
 TEST(Vectext, ConcurrentReaders) { concurrent_readers(); }
+
+TEST(Vectext, InkRightLineWidthIgnoresTrailingRightSidebearing) {
+    auto service = fixed_service();
+    const auto natural = service.layout({.text = "00:08"_str, .size = 96}).unwrap();
+    EXPECT_EQ(natural.line_width(), TextLineWidth::Logical);
+    const auto logical_width = natural.lines()[usize()].logical.width;
+    const auto ink_right = natural.ink_bounds().x + natural.ink_bounds().width;
+    ASSERT_GT(ink_right, 0.0);
+    ASSERT_LT(ink_right, logical_width);
+
+    const auto tight_width = (ink_right + logical_width) / 2.0;
+    TextRequest request{.text = "00:08"_str,
+                        .size = 96,
+                        .width = Some(Scalar(tight_width)),
+                        .max_lines = 1,
+                        .overflow = TextOverflow::ThreeDots,
+                        .whitespace = TextWhitespace::TrimWrap};
+
+    const auto logical_elided = service.layout(request).unwrap();
+    EXPECT_TRUE(logical_elided.hidden_range().is_some());
+
+    request.line_width = TextLineWidth::InkRight;
+    const auto ink_fit = service.layout(request).unwrap();
+    EXPECT_EQ(ink_fit.line_width(), TextLineWidth::InkRight);
+    EXPECT_FALSE(ink_fit.hidden_range().is_some());
+    ASSERT_EQ(ink_fit.lines().len(), usize(1));
+    EXPECT_EQ(ink_fit.glyphs().len(), usize(5));
+    EXPECT_LE(ink_fit.ink_bounds().x + ink_fit.ink_bounds().width, tight_width);
+
+    request.max_lines = 0;
+    request.overflow = TextOverflow::Clip;
+    const auto ink_nowrap = service.layout(request).unwrap();
+    EXPECT_EQ(ink_nowrap.lines().len(), usize(1));
+
+    request.line_width = TextLineWidth::Logical;
+    const auto logical_wrap = service.layout(request).unwrap();
+    EXPECT_GT(logical_wrap.lines().len(), usize(1));
+
+    request.line_width = TextLineWidth::InkRight;
+    request.width = Some(Scalar(ink_right - 1.0));
+    const auto ink_wrap = service.layout(request).unwrap();
+    ASSERT_GT(ink_wrap.lines().len(), usize(1));
+    EXPECT_LE(ink_wrap.lines()[usize()].ink.x + ink_wrap.lines()[usize()].ink.width,
+              ink_right - 1.0);
+
+    request.max_lines = 1;
+    request.overflow = TextOverflow::ThreeDots;
+    const auto ink_elided = service.layout(request).unwrap();
+    ASSERT_TRUE(ink_elided.hidden_range().is_some());
+    EXPECT_LE(ink_elided.ink_bounds().x + ink_elided.ink_bounds().width, ink_right - 1.0);
+
+    request.width = Some(Scalar(tight_width));
+    request.overflow = TextOverflow::EllipsisIfSuffixExceedsWidth;
+    const auto conditional_fit = service.layout(request).unwrap();
+    EXPECT_FALSE(conditional_fit.hidden_range().is_some());
+
+    request.width = Some(Scalar(ink_right - 1.0));
+    const auto conditional_elided = service.layout(request).unwrap();
+    EXPECT_TRUE(conditional_elided.hidden_range().is_some());
+
+    request.overflow = TextOverflow::Clip;
+    request.max_lines = 0;
+    request.wrap = TextWrap::None;
+    request.width = Some(Scalar(tight_width));
+    request.auto_size = Some(TextAutoSize{48, 96, 1});
+    const auto ink_auto = service.layout(request).unwrap();
+    ASSERT_TRUE(ink_auto.font_size().is_some());
+    EXPECT_EQ(*ink_auto.font_size(), 96.0);
+
+    request.line_width = TextLineWidth::Logical;
+    const auto logical_auto = service.layout(request).unwrap();
+    ASSERT_TRUE(logical_auto.font_size().is_some());
+    EXPECT_LT(*logical_auto.font_size(), 96.0);
+
+    request.auto_size = None();
+    request.line_width = TextLineWidth(99);
+    EXPECT_EQ(service.layout(request).unwrap_err(), TextError::InvalidValue);
+}
+
+TEST(Vectext, InkRightLineWidthHandlesShapedEdges) {
+    auto service = fixed_service();
+    const auto natural = service.layout({.text = "AA"_str, .size = 64}).unwrap();
+    const auto logical_width = natural.lines()[usize()].logical.width;
+    const auto ink_right = natural.ink_bounds().x + natural.ink_bounds().width;
+    ASSERT_GT(ink_right, 0.0);
+    ASSERT_LT(ink_right, logical_width);
+
+    const auto tight_width = (ink_right + logical_width) / 2.0;
+    const auto ink_fit = service
+                             .layout({.text = "AA"_str,
+                                      .size = 64,
+                                      .width = Some(Scalar(tight_width)),
+                                      .line_width = TextLineWidth::InkRight})
+                             .unwrap();
+    ASSERT_EQ(ink_fit.lines().len(), usize(1));
+    EXPECT_EQ(ink_fit.lines()[usize()].byte_end, 2u);
+
+    const auto ink_wrap = service
+                              .layout({.text = "AAA"_str,
+                                       .size = 64,
+                                       .width = Some(Scalar(tight_width)),
+                                       .line_width = TextLineWidth::InkRight})
+                              .unwrap();
+    ASSERT_EQ(ink_wrap.lines().len(), usize(2));
+    EXPECT_EQ(ink_wrap.lines()[usize()].byte_end, 2u);
+}
 } // namespace

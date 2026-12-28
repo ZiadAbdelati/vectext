@@ -20,6 +20,7 @@ namespace vectext {
 struct BuiltLayout {
     TextLayoutData data;
     TextBuffer<Arc<Font>> fonts;
+    TextBuffer<Scalar> fit_widths;
 };
 inline auto exceeds_width(Scalar width, Scalar limit) -> bool {
     // Layout can lose a few bits when an exact-fit width is recovered after adding padding.
@@ -49,6 +50,7 @@ auto validate(TextRequest request, TextLimits limits) -> Result<empty, TextError
     format.line_advance = request.line_advance;
     format.line_height = request.line_height;
     format.line_height_alignment = request.line_height_alignment;
+    format.line_width = request.line_width;
     format.hinting = request.hinting;
     format.tab_stop_distance = request.tab_stop_distance;
     format.weight = request.weight;
@@ -219,7 +221,7 @@ auto build_prepared(Collection &collection, TextRequest request, const PreparedT
                        .runs = TextBuffer<TextRun>(allocator.clone()),
                        .boundaries = text.boundaries,
                        .inline_boxes = TextBuffer<TextInlineBox>(allocator.clone())},
-        TextBuffer<Arc<Font>>(allocator.clone())};
+        TextBuffer<Arc<Font>>(allocator.clone()), TextBuffer<Scalar>(allocator.clone())};
     result.data.inline_objects = request.inline_objects;
     result.data.font_spans = request.font_spans;
     result.data.character_spacing = request.character_spacing;
@@ -228,6 +230,7 @@ auto build_prepared(Collection &collection, TextRequest request, const PreparedT
     result.data.line_height = request.line_height;
     result.data.line_height_alignment = request.line_height_alignment;
     result.data.line_advance = request.line_advance;
+    result.data.line_width = request.line_width;
     result.data.hinting = request.hinting;
     result.data.tab_stop_distance = request.tab_stop_distance;
     result.data.line_breaks = request.line_breaks;
@@ -391,22 +394,63 @@ auto build_prepared(Collection &collection, TextRequest request, const PreparedT
                              : c.advance;
         return followed && !c.tab && c.tracking != 0 ? value + c.tracking : value;
     };
-    auto measure = [&](slice<Character> visible, bool followed = false) {
-        Scalar width{};
-        for (usize i; i < visible.len(); ++i)
-            width += advance(visible[i], width, followed || i + usize(1) < visible.len());
-        return width;
+    struct LineExtent {
+        Scalar logical{};
+        Scalar fit{};
+    };
+    const bool fit_ink_right = request.line_width == TextLineWidth::InkRight;
+    auto char_extent = [fit_ink_right](const Character &c, Scalar x, Scalar delta) -> Scalar {
+        if (!fit_ink_right)
+            return x + delta;
+        if (c.ink.width > 0)
+            return rstd::cmp::max(Scalar(0), x + c.ink.x + c.ink.width);
+        return delta > 0 ? x + delta : Scalar(0);
+    };
+    auto measure_extent = [&](slice<Character> visible, bool followed = false) {
+        LineExtent extent;
+        for (usize i{}; i < visible.len(); ++i) {
+            const bool has_next = followed || i + usize(1) < visible.len();
+            const auto visible_delta = advance(visible[i], extent.logical, false);
+            const auto step_delta =
+                has_next ? advance(visible[i], extent.logical, true) : visible_delta;
+            extent.fit =
+                rstd::cmp::max(extent.fit, char_extent(visible[i], extent.logical, visible_delta));
+            extent.logical += step_delta;
+        }
+        if (!fit_ink_right)
+            extent.fit = extent.logical;
+        return extent;
+    };
+    auto append_dots = [&](LineExtent extent) {
+        for (int i = 0; i < dot_count; ++i) {
+            const bool has_next = i + 1 < dot_count;
+            const auto visible_delta = dot.advance;
+            const auto step_delta =
+                has_next && dot.tracking != 0 ? dot.advance + dot.tracking : dot.advance;
+            extent.fit =
+                rstd::cmp::max(extent.fit, char_extent(dot, extent.logical, visible_delta));
+            extent.logical += step_delta;
+        }
+        if (!fit_ink_right)
+            extent.fit = extent.logical;
+        return extent;
     };
     auto measure_suffix = [&](slice<Character> suffix) {
-        Scalar width{};
+        LineExtent extent;
         for (usize i{}; i < suffix.len(); ++i) {
             const auto &character = suffix[i];
             if (character.newline)
                 continue;
             const auto next = i + usize(1);
-            width += advance(character, width, next < suffix.len() && !suffix[next].newline);
+            const bool has_next = next < suffix.len() && !suffix[next].newline;
+            const auto visible_delta = advance(character, extent.logical, false);
+            const auto step_delta =
+                has_next ? advance(character, extent.logical, true) : visible_delta;
+            extent.fit =
+                rstd::cmp::max(extent.fit, char_extent(character, extent.logical, visible_delta));
+            extent.logical += step_delta;
         }
-        return width;
+        return fit_ink_right ? extent.fit : extent.logical;
     };
     auto unsafe_edge = [&](usize i) { return i < chars.len() && chars[i].reshape_before; };
     auto reshape = [&](usize begin, usize end) {
@@ -430,18 +474,23 @@ auto build_prepared(Collection &collection, TextRequest request, const PreparedT
     Index byte_start{};
     Scalar y{};
     bool finished{};
-    TextBuffer<Scalar> complete_widths(allocator.clone());
+    TextBuffer<LineExtent> complete_extents(allocator.clone());
     TextBuffer<Character> visible(allocator.clone());
     while (!finished) {
         usize end = start, last_break = start;
         Scalar width{};
+        Scalar fit_width{};
         while (end < chars.len() && !chars[end].newline) {
             auto cluster = end;
             auto next = width;
-            Scalar visible_width{};
+            Scalar visible_width = fit_ink_right ? fit_width : Scalar(0);
             do {
                 const auto &character = chars[cluster++];
-                visible_width = next + advance(character, next, false);
+                const auto visible_delta = advance(character, next, false);
+                visible_width =
+                    fit_ink_right
+                        ? rstd::cmp::max(visible_width, char_extent(character, next, visible_delta))
+                        : next + visible_delta;
                 next += advance(character, next);
             } while (!chars[cluster - usize(1)].cluster_end);
 
@@ -450,7 +499,8 @@ auto build_prepared(Collection &collection, TextRequest request, const PreparedT
             bool overflow = wrap && !trailing_space && exceeds_width(visible_width, *request.width);
             if (overflow && (unsafe_edge(start) || unsafe_edge(cluster))) {
                 auto candidate = rstd_try(reshape(start, cluster));
-                overflow = exceeds_width(measure(candidate.characters.as_slice()), *request.width);
+                overflow = exceeds_width(measure_extent(candidate.characters.as_slice()).fit,
+                                         *request.width);
             }
             if (overflow && end > start) {
                 if (last_break > start) {
@@ -464,6 +514,8 @@ auto build_prepared(Collection &collection, TextRequest request, const PreparedT
                 }
             }
             width = next;
+            if (!trailing_space)
+                fit_width = visible_width;
             end = cluster;
             if (chars[end - usize(1)].soft_break) {
                 last_break = end;
@@ -488,8 +540,8 @@ auto build_prepared(Collection &collection, TextRequest request, const PreparedT
         trim_line();
         bool width_elide{};
         bool needs_suffix_mark{};
-        const bool marker_fits =
-            !conditional_ellipsis || !want_dots || !exceeds_width(dot.advance, *request.width);
+        const bool marker_fits = !conditional_ellipsis || !want_dots ||
+                                 !exceeds_width(append_dots(LineExtent{}).fit, *request.width);
         if (conditional_ellipsis && want_dots && visible_end > start &&
             (last_line || (result.data.lines.is_empty() && end == chars.len()))) {
             auto source_part = [&](usize end) {
@@ -499,9 +551,9 @@ auto build_prepared(Collection &collection, TextRequest request, const PreparedT
             Scalar displayed_width{};
             if (unsafe_edge(start) || unsafe_edge(visible_end)) {
                 auto candidate = rstd_try(reshape(start, visible_end));
-                displayed_width = measure(candidate.characters.as_slice());
+                displayed_width = measure_extent(candidate.characters.as_slice()).fit;
             } else
-                displayed_width = measure(source_part(visible_end));
+                displayed_width = measure_extent(source_part(visible_end)).fit;
             width_elide = exceeds_width(displayed_width, *request.width);
             needs_suffix_mark = width_elide;
             if (!width_elide && clipped) {
@@ -520,7 +572,7 @@ auto build_prepared(Collection &collection, TextRequest request, const PreparedT
             return want_dots && (clipped || width_elide) &&
                    (!conditional_ellipsis || (needs_suffix_mark && marker_fits));
         };
-        complete_widths.clear();
+        complete_extents.clear();
         ShapedText reshaped;
         bool have_reshaped{};
         // Kerning or contextual substitution can change the measured width at an actual line edge.
@@ -531,22 +583,28 @@ auto build_prepared(Collection &collection, TextRequest request, const PreparedT
             const bool dots = show_dots();
             if (!request.width || (!dots && (!wrap || !have_reshaped)))
                 break;
-            Scalar actual{};
+            LineExtent extent;
             if (have_reshaped) {
-                actual = measure(reshaped.characters.as_slice(), dots);
+                extent = measure_extent(reshaped.characters.as_slice(), dots);
             } else {
-                if (complete_widths.is_empty()) {
-                    complete_widths.push(0.0);
+                if (complete_extents.is_empty()) {
+                    complete_extents.push(LineExtent{});
+                    LineExtent running;
                     for (auto i = start; i < visible_end; ++i) {
-                        actual += advance(chars[i], actual);
-                        complete_widths.push(Scalar(actual));
+                        const auto visible_delta = advance(chars[i], running.logical, false);
+                        running.fit = rstd::cmp::max(
+                            running.fit, char_extent(chars[i], running.logical, visible_delta));
+                        running.logical += advance(chars[i], running.logical, true);
+                        complete_extents.push(LineExtent(running));
                     }
                 }
-                actual = complete_widths[visible_end - start];
+                extent = complete_extents[visible_end - start];
+                if (!fit_ink_right)
+                    extent.fit = extent.logical;
             }
             if (dots)
-                actual += dot_count * dot.advance + (dot_count - 1) * dot.tracking;
-            if (!exceeds_width(actual, *request.width))
+                extent = append_dots(extent);
+            if (!exceeds_width(extent.fit, *request.width))
                 break;
             auto earlier = visible_end;
             while (earlier > start) {
@@ -596,6 +654,7 @@ auto build_prepared(Collection &collection, TextRequest request, const PreparedT
         if (result.data.glyphs.len() + visible.len() > usize(collection.limits.glyphs))
             return Err(TextError::Limit);
         width = 0;
+        Scalar line_fit_width{};
         auto &first = result.fonts[usize()];
         bool use_base_metrics =
             request.line_metrics == TextLineMetrics::PrimaryFont || visible.is_empty();
@@ -611,11 +670,15 @@ auto build_prepared(Collection &collection, TextRequest request, const PreparedT
         Scalar object_ascent{}, object_descent{};
         for (usize i{}; i < visible.len(); ++i) {
             auto &c = visible[i];
-            auto delta = advance(c, width, i + usize(1) < visible.len());
+            const auto visible_delta = advance(c, width, false);
+            auto delta = i + usize(1) < visible.len() ? advance(c, width, true) : visible_delta;
             if (!finite(delta))
                 return Err(TextError::Limit);
             if (delta < 0)
                 return Err(TextError::Unsupported);
+            if (fit_ink_right)
+                line_fit_width =
+                    rstd::cmp::max(line_fit_width, char_extent(c, width, visible_delta));
             width += delta;
             if (c.object != ~Index{}) {
                 object_ascent = rstd::cmp::max(object_ascent, c.ascent);
@@ -777,6 +840,7 @@ auto build_prepared(Collection &collection, TextRequest request, const PreparedT
             result.data.logical = {left, 0, right - left, bottom};
         }
         result.data.lines.push(rstd::move(line));
+        result.fit_widths.push(Scalar(fit_ink_right ? line_fit_width : width));
         y += line_advance + request.line_spacing;
         if (!finite(y) || y > 1048576 || width > 1048576)
             return Err(TextError::Limit);
@@ -844,8 +908,8 @@ auto build_layout(Collection &collection, TextRequest request) -> Result<BuiltLa
         if (request.height.is_some() && value.data.logical.height > *request.height)
             return false;
         if (request.width)
-            for (const auto &line : value.data.lines)
-                if (exceeds_width(line.logical.width, *request.width))
+            for (auto width : value.fit_widths)
+                if (exceeds_width(width, *request.width))
                     return false;
         return true;
     };

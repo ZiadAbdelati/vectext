@@ -148,6 +148,7 @@ auto TextLayout::from_boundaries(TextLayoutData data, TextAllocator allocator)
         (data.line_advance == TextLineAdvance::FixedHeight && data.line_height.is_none()) ||
         data.line_height_alignment < TextLineHeightAlignment::Top ||
         data.line_height_alignment > TextLineHeightAlignment::Bottom ||
+        data.line_width < TextLineWidth::Logical || data.line_width > TextLineWidth::InkRight ||
         !valid_hinting(data.hinting) || !detail::valid_tab_stop_distance(data.tab_stop_distance) ||
         data.lines.is_empty())
         return Err(TextError::InvalidValue);
